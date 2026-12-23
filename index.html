@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Berkshire Hathaway 13F Tracker</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+         background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }
+  h1 { font-size: 1.6rem; margin: 0 0 4px; }
+  .sub { color: #94a3b8; font-size: .9rem; margin-bottom: 24px; }
+  .card { background: #1e293b; border-radius: 12px; padding: 16px;
+          margin-bottom: 16px; box-shadow: 0 2px 8px rgba(0,0,0,.3); }
+  table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid #334155; }
+  th { color: #94a3b8; font-weight: 600; font-size: .8rem;
+       text-transform: uppercase; letter-spacing: .03em; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .bar { height: 6px; background: #334155; border-radius: 3px; overflow: hidden; }
+  .bar > span { display: block; height: 100%; background: #38bdf8; }
+  .tag { display: inline-block; padding: 2px 8px; border-radius: 999px;
+         font-size: .72rem; font-weight: 700; letter-spacing: .03em; }
+  .NEW    { background: #064e3b; color: #6ee7b7; }
+  .ADDED  { background: #1e3a8a; color: #93c5fd; }
+  .REDUCED{ background: #78350f; color: #fcd34d; }
+  .EXIT   { background: #7f1d1d; color: #fca5a5; }
+  .HOLD   { background: #334155; color: #cbd5e1; }
+  #status { color: #94a3b8; font-size: .85rem; margin-bottom: 12px; }
+  .error { color: #fca5a5; }
+  a { color: #38bdf8; }
+</style>
+</head>
+<body>
+<h1>🏛️ Berkshire Hathaway – 13F Portfolio</h1>
+<div class="sub">Automatisch geladen von SEC EDGAR. Letzte Aktualisierung: <span id="updated">–</span></div>
+<div id="status">Lade Daten …</div>
+<div id="content"></div>
+
+<script>
+// Berkshire Hathaway CIK
+const CIK = "0001067983";
+const SEC_HEADERS = { "User-Agent": "BerkshireTracker/1.0 (contact@example.com)" };
+
+// Bekannte CUSIP -> Ticker/Name (kannst du erweitern)
+const CUSIP_MAP = {
+  "037833100": "Apple Inc.",
+  "02079K305": "Alphabet Inc. (Class A)",
+  "02079K107": "Alphabet Inc. (Class C)",
+  "025816109": "American Express Co.",
+  "191216100": "Coca-Cola Co.",
+  "674599105": "Occidental Petroleum Corp.",
+  "615369105": "Moody's Corp.",
+  "060505104": "Bank of America Corp.",
+  "674599106": "Occidental Petroleum Corp. (Warrants)",
+  "30231G102": "Exxon Mobil Corp.",
+  "713448108": "PepsiCo Inc.",
+  "46625H100": "JPMorgan Chase & Co.",
+  "11135F101": "Broadcom Inc.",
+  "247361702": "Delta Air Lines Inc.",
+  "458140100": "Intel Corp."
+};
+
+async function secFetch(url) {
+  const res = await fetch(url, { headers: SEC_HEADERS });
+  if (!res.ok) throw new Error("SEC HTTP " + res.status);
+  return res.text();
+}
+
+async function getRecentFilings() {
+  const url = `https://data.sec.gov/submissions/CIK${CIK}.json`;
+  const data = await (await fetch(url, { headers: SEC_HEADERS })).json();
+  const forms = data.filings.recent.form;
+  const accessions = data.filings.recent.accessionNumber;
+  const dates = data.filings.recent.filingDate;
+  const primary = data.filings.recent.primaryDocument;
+  const out = [];
+  for (let i = 0; i < forms.length; i++) {
+    if (forms[i] === "13F-HR") {
+      out.push({
+        accession: accessions[i],
+        date: dates[i],
+        primary: primary[i]
+      });
+      if (out.length >= 2) break; // aktuell + Vorquartal
+    }
+  }
+  return out;
+}
+
+function parseInfotable(xmlText) {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(xmlText, "application/xml");
+  const rows = [...doc.querySelectorAll("infoTable")];
+  const positions = {};
+  for (const row of rows) {
+    const cusip = row.querySelector("cusip")?.textContent?.trim();
+    if (!cusip) continue;
+    const value = parseInt(row.querySelector("value")?.textContent || "0", 10);
+    const shares = parseInt(row.querySelector("shrsOrPrnAmt > sshPrnamt")?.textContent || "0", 10);
+    const putCall = row.querySelector("putCall")?.textContent || "";
+    const issuer = row.querySelector("nameOfIssuer")?.textContent?.trim() || cusip;
+    // Nur echte Aktien (keine Puts/Calls) zählen
+    if (putCall) continue;
+    if (!positions[cusip]) {
+      positions[cusip] = { cusip, issuer, value: 0, shares: 0 };
+    }
+    positions[cusip].value += value;
+    positions[cusip].shares += shares;
+  }
+  return positions;
+}
+
+async function getFilingData(filing) {
+  const accPath = filing.accession.replace(/-/g, "");
+  const base = `https://www.sec.gov/Archives/edgar/data/${parseInt(CIK,10)}/${accPath}/`;
+  // Infotable-Datei finden
+  const indexUrl = base + `index.json`;
+  const index = await (await fetch(indexUrl, { headers: SEC_HEADERS })).json();
+  const items = index.directory.item.map(i => i.name);
+  const infoFile = items.find(n => n.endsWith(".xml") && !n.includes("primary"));
+  if (!infoFile) throw new Error("Keine Infotable gefunden");
+  const xml = await secFetch(base + infoFile);
+  return parseInfotable(xml);
+}
+
+function pctChange(cur, prev) {
+  if (prev === 0 && cur > 0) return { tag: "NEW" };
+  if (prev > 0 && cur === 0) return { tag: "EXIT" };
+  if (cur === prev) return { tag: "HOLD" };
+  return { tag: cur > prev ? "ADDED" : "REDUCED" };
+}
+
+async function main() {
+  const status = document.getElementById("status");
+  try {
+    status.textContent = "Lade Filings …";
+    const filings = await getRecentFilings();
+    if (filings.length === 0) throw new Error("Kein 13F-HR gefunden");
+
+    status.textContent = "Lade aktuellen Bericht …";
+    const current = await getFilingData(filings[0]);
+    const previous = filings[1] ? await getFilingData(filings[1]) : {};
+
+    const totalValue = Object.values(current).reduce((s, p) => s + p.value, 0);
+
+    const rows = Object.values(current)
+      .sort((a, b) => b.value - a.value)
+      .map(p => {
+        const prev = previous[p.cusip]?.shares || 0;
+        const change = pctChange(p.shares, prev);
+        return {
+          ...p,
+          name: CUSIP_MAP[p.cusip] || p.issuer,
+          weight: totalValue ? (p.value / totalValue) * 100 : 0,
+          change
+        };
+      });
+
+    document.getElementById("updated").textContent = filings[0].date;
+
+    const html = `
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;margin-bottom:12px">
+          <strong>${rows.length} Positionen</strong>
+          <span>Portfoliowert: $${(totalValue/1e9).toFixed(2)} Mrd.</span>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Unternehmen</th>
+              <th class="num">Gewicht</th>
+              <th class="num">Aktien</th>
+              <th class="num">Wert ($)</th>
+              <th>Änderung</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.map(r => `
+              <tr>
+                <td>${r.name}<br><small style="color:#64748b">${r.cusip}</small></td>
+                <td class="num">
+                  ${r.weight.toFixed(2)}%
+                  <div class="bar"><span style="width:${r.weight}%"></span></div>
+                </td>
+                <td class="num">${r.shares.toLocaleString("de-DE")}</td>
+                <td class="num">${(r.value/1e9).toFixed(2)} Mrd.</td>
+                <td><span class="tag ${r.change.tag}">${r.change.tag}</span></td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+    document.getElementById("content").innerHTML = html;
+    status.textContent = "✅ Geladen. Vergleich mit Vorquartal (" + (filings[1]?.date || "–") + ").";
+  } catch (e) {
+    status.innerHTML = `<span class="error">Fehler: ${e.message}</span><br>
+      <small>Hinweis: SEC blockiert direkte Browser-Requests (CORS). Nutze einen lokalen Server oder GitHub Pages.</small>`;
+  }
+}
+main();
+</script>
+</body>
+</html>
